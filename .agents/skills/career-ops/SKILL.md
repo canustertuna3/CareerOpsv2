@@ -3,7 +3,7 @@ name: career-ops
 description: AI job search command center -- evaluate offers, generate CVs, scan portals, track applications
 arguments: mode # Claude Code specific
 user-invocable: true
-argument-hint: "[scan | deep | pdf | oferta | ofertas | apply | batch | tracker | pipeline | contacto | training | project | interview-prep | update]"
+argument-hint: "[scan | company | company {name/URL} | linkedin | linkedin {url} | deep | pdf | oferta | ofertas | apply | batch | tracker | pipeline | contacto | outreach | quality | interview | deadlines | coverletter | weekly | training | project | interview-prep | patterns | followup | update]"
 license: MIT
 ---
 
@@ -32,6 +32,20 @@ Determine the mode from `$mode`:
 | `batch` | `batch` |
 | `patterns` | `patterns` |
 | `followup` | `followup` |
+| `outreach` | `outreach` |
+| `interview` | `interview` |
+| `deadlines` | `deadlines` |
+| `coverletter` | `coverletter` |
+| `weekly` | `weekly` |
+| `quality` | `quality` |
+| `company` (no args) | `company` — MODE 1: company radar / discovery sweep |
+| `company {name or URL}` | `company` — MODE 2: deep dive on that specific company; pass name/URL as argument to the mode |
+| `linkedin` (no args) | `linkedin` — audit profile URL from config/profile.yml |
+| `linkedin {url or slug}` | `linkedin` — audit the given profile URL |
+
+**`company` argument parsing:** If `$mode` starts with `company`, always route to `company` mode. Extract everything after the first word as the company argument (may be empty, a name, or a URL).
+
+**`linkedin` argument parsing:** If `$mode` starts with `linkedin`, always route to `linkedin` mode. Extract everything after the first word as the profile URL/slug (may be empty — fall back to `config/profile.yml → candidate.linkedin`).
 
 **Auto-pipeline detection:** If `$mode` is not a known sub-command AND contains JD text (keywords: "responsibilities", "requirements", "qualifications", "about the role", "we're looking for", company name + role) or a URL to a JD, execute `auto-pipeline`.
 
@@ -60,9 +74,19 @@ Available commands:
   /career-ops tracker   → Application status overview
   /career-ops apply     → Live application assistant (reads form + generates answers)
   /career-ops scan      → Scan portals and discover new offers
+  /career-ops company   → Company radar: find new companies to track
+  /career-ops company {name or URL} → Deep dive: roles, fit, outreach, application readiness
+  /career-ops linkedin  → LinkedIn profile audit: scored /10, keyword gaps, rewrite suggestions
+  /career-ops linkedin {url} → LinkedIn audit for a specific profile URL
   /career-ops batch     → Batch processing with parallel workers
   /career-ops patterns  → Analyze rejection patterns and improve targeting
   /career-ops followup  → Follow-up cadence tracker: flag overdue, generate drafts
+  /career-ops outreach  → Cold outreach pipeline: suggest targets, draft LinkedIn messages, track follow-ups
+  /career-ops quality   → Pre-submission QA: score CV + cover letter /10, flag ATS issues, line edits, clearance verdict
+  /career-ops interview → Full interview prep pack: company deep-dive, STAR stories, case/HEOR technical prep, salary script, smart questions
+  /career-ops deadlines    → Deadline tracker: countdown, URGENT/UPCOMING flags, weekly digest, 30-day prep trigger
+  /career-ops coverletter  → Generate personalised 250-300 word cover letter + inline quality score; flags < 7/10 for revision
+  /career-ops weekly       → Full weekly job search report: pipeline health, opportunities, outreach, gaps, next-week priorities
 
 Inbox: add URLs to data/pipeline.md → /career-ops pipeline
 Or paste a JD directly to run the full pipeline.
@@ -77,12 +101,12 @@ After determining the mode, load the necessary files before executing:
 ### Modes that require `_shared.md` + their mode file:
 Read `modes/_shared.md` + `modes/{mode}.md`
 
-Applies to: `auto-pipeline`, `oferta`, `ofertas`, `pdf`, `contacto`, `apply`, `pipeline`, `scan`, `batch`
+Applies to: `auto-pipeline`, `oferta`, `ofertas`, `pdf`, `contacto`, `apply`, `pipeline`, `scan`, `batch`, `company`
 
 ### Standalone modes (only their mode file):
 Read `modes/{mode}.md`
 
-Applies to: `tracker`, `deep`, `interview-prep`, `training`, `project`, `patterns`, `followup`
+Applies to: `tracker`, `deep`, `interview-prep`, `interview`, `deadlines`, `coverletter`, `weekly`, `training`, `project`, `patterns`, `followup`, `outreach`, `quality`, `linkedin`
 
 ### Modes delegated to subagent:
 For `scan`, `apply` (with Playwright), and `pipeline` (3+ URLs): launch as Agent with the content of `_shared.md` + `modes/{mode}.md` injected into the subagent prompt.

@@ -1,0 +1,1 @@
+/bin/bash: /Users/canustertuna/career-ops/morning-scan.sh: No such file or directory

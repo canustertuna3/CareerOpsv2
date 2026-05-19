@@ -1,249 +1,317 @@
-# Modo: scan — Portal Scanner (Descubrimiento de Ofertas)
+# Scan Mode — Parallel Multi-Agent Discovery
 
-Escanea portales de empleo configurados, filtra por relevancia de título, y añade nuevas ofertas al pipeline para evaluación posterior.
+Discovers new job openings via 5 parallel sector workers running simultaneously, merges results, auto-evaluates every new role, and expands portals.yml when high-scoring companies are found.
 
-> **Nota (v1.5+):** El escáner por defecto (`scan.mjs` / `npm run scan`) es **zero-token** y sólo consulta directamente las APIs públicas de Greenhouse, Ashby y Lever. Los niveles con Playwright/WebSearch descritos abajo son el flujo **agente** (ejecutado por Claude/Codex), no lo que hace `scan.mjs`. Si una empresa no tiene API Greenhouse/Ashby/Lever, `scan.mjs` la ignorará; para esos casos, el agente debe completar manualmente el Nivel 1 (Playwright) o Nivel 3 (WebSearch).
+---
 
-## Ejecución recomendada
+## Execution model
 
-Ejecutar como subagente para no consumir contexto del main:
+**Always launch via `./batch/sector-runner.sh`** — this spawns 5 independent `claude -p` workers in parallel, waits for all to complete, merges tracker additions, and prints a ranked summary.
 
-```
-Agent(
-    subagent_type="general-purpose",
-    prompt="[contenido de este archivo + datos específicos]",
-    run_in_background=True
-)
-```
-
-## Configuración
-
-Leer `portals.yml` que contiene:
-- `search_queries`: Lista de queries WebSearch con `site:` filters por portal (descubrimiento amplio)
-- `tracked_companies`: Empresas específicas con `careers_url` para navegación directa
-- `title_filter`: Keywords positive/negative/seniority_boost para filtrado de títulos
-
-## Estrategia de descubrimiento (3 niveles)
-
-### Nivel 1 — Playwright directo (PRINCIPAL)
-
-**Para cada empresa en `tracked_companies`:** Navegar a su `careers_url` con Playwright (`browser_navigate` + `browser_snapshot`), leer TODOS los job listings visibles, y extraer título + URL de cada uno. Este es el método más fiable porque:
-- Ve la página en tiempo real (no resultados cacheados de Google)
-- Funciona con SPAs (Ashby, Lever, Workday)
-- Detecta ofertas nuevas al instante
-- No depende de la indexación de Google
-
-**Cada empresa DEBE tener `careers_url` en portals.yml.** Si no la tiene, buscarla una vez, guardarla, y usar en futuros scans.
-
-### Nivel 2 — ATS APIs / Feeds (COMPLEMENTARIO)
-
-Para empresas con API pública o feed estructurado, usar la respuesta JSON/XML como complemento rápido de Nivel 1. Es más rápido que Playwright y reduce errores de scraping visual.
-
-**Soporte actual (variables entre `{}`):**
-- **Greenhouse**: `https://boards-api.greenhouse.io/v1/boards/{company}/jobs`
-- **Ashby**: `https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams`
-- **BambooHR**: lista `https://{company}.bamboohr.com/careers/list`; detalle de una oferta `https://{company}.bamboohr.com/careers/{id}/detail`
-- **Lever**: `https://api.lever.co/v0/postings/{company}?mode=json`
-- **Teamtailor**: `https://{company}.teamtailor.com/jobs.rss`
-- **Workday**: `https://{company}.{shard}.myworkdayjobs.com/wday/cxs/{company}/{site}/jobs`
-
-**Convención de parsing por provider:**
-- `greenhouse`: `jobs[]` → `title`, `absolute_url`
-- `ashby`: GraphQL `ApiJobBoardWithTeams` con `organizationHostedJobsPageName={company}` → `jobBoard.jobPostings[]` (`title`, `id`; construir URL pública si no viene en payload)
-- `bamboohr`: lista `result[]` → `jobOpeningName`, `id`; construir URL de detalle `https://{company}.bamboohr.com/careers/{id}/detail`; para leer el JD completo, hacer GET del detalle y usar `result.jobOpening` (`jobOpeningName`, `description`, `datePosted`, `minimumExperience`, `compensation`, `jobOpeningShareUrl`)
-- `lever`: array raíz `[]` → `text`, `hostedUrl` (fallback: `applyUrl`)
-- `teamtailor`: RSS items → `title`, `link`
-- `workday`: `jobPostings[]`/`jobPostings` (según tenant) → `title`, `externalPath` o URL construida desde el host
-
-### Nivel 3 — WebSearch queries (DESCUBRIMIENTO AMPLIO)
-
-Los `search_queries` con `site:` filters cubren portales de forma transversal (todos los Ashby, todos los Greenhouse, etc.). Útil para descubrir empresas NUEVAS que aún no están en `tracked_companies`, pero los resultados pueden estar desfasados.
-
-**Prioridad de ejecución:**
-1. Nivel 1: Playwright → todas las `tracked_companies` con `careers_url`
-2. Nivel 2: API → todas las `tracked_companies` con `api:`
-3. Nivel 3: WebSearch → todos los `search_queries` con `enabled: true`
-
-Los niveles son aditivos — se ejecutan todos, los resultados se mezclan y deduplicar.
-
-## Workflow
-
-1. **Leer configuración**: `portals.yml`
-2. **Leer historial**: `data/scan-history.tsv` → URLs ya vistas
-3. **Leer dedup sources**: `data/applications.md` + `data/pipeline.md`
-
-4. **Nivel 1 — Playwright scan** (paralelo en batches de 3-5):
-   Para cada empresa en `tracked_companies` con `enabled: true` y `careers_url` definida:
-   a. `browser_navigate` a la `careers_url`
-   b. `browser_snapshot` para leer todos los job listings
-   c. Si la página tiene filtros/departamentos, navegar las secciones relevantes
-   d. Para cada job listing extraer: `{title, url, company}`
-   e. Si la página pagina resultados, navegar páginas adicionales
-   f. Acumular en lista de candidatos
-   g. Si `careers_url` falla (404, redirect), intentar `scan_query` como fallback y anotar para actualizar la URL
-
-5. **Nivel 2 — ATS APIs / feeds** (paralelo):
-   Para cada empresa en `tracked_companies` con `api:` definida y `enabled: true`:
-   a. WebFetch de la URL de API/feed
-   b. Si `api_provider` está definido, usar su parser; si no está definido, inferir por dominio (`boards-api.greenhouse.io`, `jobs.ashbyhq.com`, `api.lever.co`, `*.bamboohr.com`, `*.teamtailor.com`, `*.myworkdayjobs.com`)
-   c. Para **Ashby**, enviar POST con:
-      - `operationName: ApiJobBoardWithTeams`
-      - `variables.organizationHostedJobsPageName: {company}`
-      - query GraphQL de `jobBoardWithTeams` + `jobPostings { id title locationName employmentType compensationTierSummary }`
-   d. Para **BambooHR**, la lista solo trae metadatos básicos. Para cada item relevante, leer `id`, hacer GET a `https://{company}.bamboohr.com/careers/{id}/detail`, y extraer el JD completo desde `result.jobOpening`. Usar `jobOpeningShareUrl` como URL pública si viene; si no, usar la URL de detalle.
-   e. Para **Workday**, enviar POST JSON con al menos `{"appliedFacets":{},"limit":20,"offset":0,"searchText":""}` y paginar por `offset` hasta agotar resultados
-   f. Para cada job extraer y normalizar: `{title, url, company}`
-   g. Acumular en lista de candidatos (dedup con Nivel 1)
-
-6. **Nivel 3 — WebSearch queries** (paralelo si posible):
-   Para cada query en `search_queries` con `enabled: true`:
-   a. Ejecutar WebSearch con el `query` definido
-   b. De cada resultado extraer: `{title, url, company}`
-      - **title**: del título del resultado (antes del " @ " o " | ")
-      - **url**: URL del resultado
-      - **company**: después del " @ " en el título, o extraer del dominio/path
-   c. Acumular en lista de candidatos (dedup con Nivel 1+2)
-
-6. **Filtrar por título** usando `title_filter` de `portals.yml`:
-   - Al menos 1 keyword de `positive` debe aparecer en el título (case-insensitive)
-   - 0 keywords de `negative` deben aparecer
-   - `seniority_boost` keywords dan prioridad pero no son obligatorios
-
-6b. **Filtrar por ubicación (opcional)** usando `location_filter` de `portals.yml`:
-   - Si el bloque `location_filter` está ausente, todas las ubicaciones pasan (comportamiento por defecto)
-   - Ubicación vacía en una oferta → pasa (no penalizar datos faltantes)
-   - Cualquier keyword de `block` presente → rechazar (precedencia sobre allow)
-   - `allow` vacío → pasa (ya superó block)
-   - `allow` no vacío → debe coincidir al menos una keyword
-   - Todas las coincidencias son case-insensitive substring
-   - La ubicación se persiste como 7ª columna en `scan-history.tsv` para auditoría posterior
-
-7. **Deduplicar** contra 3 fuentes:
-   - `scan-history.tsv` → URL exacta ya vista
-   - `applications.md` → empresa + rol normalizado ya evaluado
-   - `pipeline.md` → URL exacta ya en pendientes o procesadas
-
-7.5. **Verificar liveness de resultados de WebSearch (Nivel 3)** — ANTES de añadir a pipeline:
-
-   Los resultados de WebSearch pueden estar desactualizados (Google cachea resultados durante semanas o meses). Para evitar evaluar ofertas expiradas, verificar con Playwright cada URL nueva que provenga del Nivel 3. Los Niveles 1 y 2 son inherentemente en tiempo real y no requieren esta verificación.
-
-   Para cada URL nueva de Nivel 3 (secuencial — NUNCA Playwright en paralelo):
-   a. `browser_navigate` a la URL
-   b. `browser_snapshot` para leer el contenido
-   c. Clasificar:
-      - **Activa**: título del puesto visible + descripción del rol + control visible de Apply/Submit/Solicitar dentro del contenido principal. No contar texto genérico de header/navbar/footer.
-      - **Expirada** (cualquiera de estas señales):
-        - URL final contiene `?error=true` (Greenhouse redirige así cuando la oferta está cerrada)
-        - Página contiene: "job no longer available" / "no longer open" / "position has been filled" / "this job has expired" / "page not found"
-        - Solo navbar y footer visibles, sin contenido JD (contenido < ~300 chars)
-   d. Si expirada: registrar en `scan-history.tsv` con status `skipped_expired` y descartar
-   e. Si activa: continuar al paso 8
-
-   **No interrumpir el scan entero si una URL falla.** Si `browser_navigate` da error (timeout, 403, etc.), marcar como `skipped_expired` y continuar con la siguiente.
-
-8. **Para cada oferta nueva verificada que pase filtros**:
-   a. Añadir a `pipeline.md` sección "Pendientes": `- [ ] {url} | {company} | {title}`
-   b. Registrar en `scan-history.tsv`: `{url}\t{date}\t{query_name}\t{title}\t{company}\tadded`
-
-9. **Ofertas filtradas por título**: registrar en `scan-history.tsv` con status `skipped_title`
-10. **Ofertas duplicadas**: registrar con status `skipped_dup`
-11. **Ofertas expiradas (Nivel 3)**: registrar con status `skipped_expired`
-
-## Extracción de título y empresa de WebSearch results
-
-Los resultados de WebSearch vienen en formato: `"Job Title @ Company"` o `"Job Title | Company"` o `"Job Title — Company"`.
-
-Patrones de extracción por portal:
-- **Ashby**: `"Senior AI PM (Remote) @ EverAI"` → title: `Senior AI PM`, company: `EverAI`
-- **Greenhouse**: `"AI Engineer at Anthropic"` → title: `AI Engineer`, company: `Anthropic`
-- **Lever**: `"Product Manager - AI @ Temporal"` → title: `Product Manager - AI`, company: `Temporal`
-
-Regex genérico: `(.+?)(?:\s*[@|—–-]\s*|\s+at\s+)(.+?)$`
-
-## URLs privadas
-
-Si se encuentra una URL no accesible públicamente:
-1. Guardar el JD en `jds/{company}-{role-slug}.md`
-2. Añadir a pipeline.md como: `- [ ] local:jds/{company}-{role-slug}.md | {company} | {title}`
-
-## Scan History
-
-`data/scan-history.tsv` trackea TODAS las URLs vistas:
-
-```
-url	first_seen	portal	title	company	status
-https://...	2026-02-10	Ashby — AI PM	PM AI	Acme	added
-https://...	2026-02-10	Greenhouse — SA	Junior Dev	BigCo	skipped_title
-https://...	2026-02-10	Ashby — AI PM	SA AI	OldCo	skipped_dup
-https://...	2026-02-10	WebSearch — AI PM	PM AI	ClosedCo	skipped_expired
+```bash
+cd /Users/canustertuna/career-ops
+./batch/sector-runner.sh                              # all 5 sectors
+./batch/sector-runner.sh --sectors pharma-medtech     # single sector
+./batch/sector-runner.sh --dry-run                    # preview plan
+./batch/sector-runner.sh --model claude-haiku-4-5-20251001  # budget mode
 ```
 
-## Resumen de salida
+### Alternative: Agent tool (if running inside Claude Code)
+
+To launch from within the main context, spawn all 5 workers in parallel using the Agent tool, then run the merge step after all complete:
 
 ```
-Portal Scan — {YYYY-MM-DD}
-━━━━━━━━━━━━━━━━━━━━━━━━━━
-Queries ejecutados: N
-Ofertas encontradas: N total
-Filtradas por título: N relevantes
-Duplicadas: N (ya evaluadas o en pipeline)
-Expiradas descartadas: N (links muertos, Nivel 3)
-Nuevas añadidas a pipeline.md: N
+[In parallel — all 5 at once:]
+Agent(subagent_type="general-purpose", run_in_background=True,
+  prompt="{_shared.md content}\n\n{batch/sector-prompts/pharma-medtech.md}\n\nDate: {today}. Project: /Users/canustertuna/career-ops")
 
-  + {company} | {title} | {query_name}
-  ...
+Agent(subagent_type="general-purpose", run_in_background=True,
+  prompt="{_shared.md content}\n\n{batch/sector-prompts/consulting.md}\n\nDate: {today}. Project: /Users/canustertuna/career-ops")
 
-→ Ejecuta /career-ops pipeline para evaluar las nuevas ofertas.
+Agent(subagent_type="general-purpose", run_in_background=True,
+  prompt="{_shared.md content}\n\n{batch/sector-prompts/health-services-ngos.md}\n\nDate: {today}. Project: /Users/canustertuna/career-ops")
+
+Agent(subagent_type="general-purpose", run_in_background=True,
+  prompt="{_shared.md content}\n\n{batch/sector-prompts/inhouse-strategy.md}\n\nDate: {today}. Project: /Users/canustertuna/career-ops")
+
+Agent(subagent_type="general-purpose", run_in_background=True,
+  prompt="{_shared.md content}\n\n{batch/sector-prompts/stream-b.md}\n\nDate: {today}. Project: /Users/canustertuna/career-ops")
+
+[After all 5 complete:]
+run: node merge-tracker.mjs
+print: unified summary (see Output Summary section below)
 ```
 
-## Gestión de careers_url
+---
 
-Cada empresa en `tracked_companies` debe tener `careers_url` — la URL directa a su página de ofertas. Esto evita buscarlo cada vez.
+## The 5 Workers
 
-**REGLA: Usa siempre la URL corporativa de la empresa; recurre al endpoint ATS solo si no existe página corporativa propia.**
+| # | Worker file | Scope | Streams |
+|---|-------------|-------|---------|
+| 1 | `batch/sector-prompts/pharma-medtech.md` | Pharma & Life Sciences + MedTech & Medical Devices | A |
+| 2 | `batch/sector-prompts/consulting.md` | All consulting: HEOR boutiques, economic consulting, management consulting (general), healthcare & life sciences consulting | A |
+| 3 | `batch/sector-prompts/health-services-ngos.md` | Healthcare services, digital health, NHS, NGOs & international agencies, newly discovered | A |
+| 4 | `batch/sector-prompts/inhouse-strategy.md` | In-house strategy & corporate consulting (BizOps, corporate dev, strategy & ops) | A |
+| 5 | `batch/sector-prompts/stream-b.md` | All job board discovery queries (portals.yml `search_queries` + 35 fixed discovery queries) | B |
 
-El `careers_url` debe apuntar a la página de empleo propia de la empresa siempre que esté disponible. Muchas empresas usan Workday, Greenhouse o Lever por debajo, pero exponen los IDs de las vacantes solo a través de su dominio corporativo. Usar la URL ATS directa cuando existe una página corporativa puede causar falsos errores 410 porque los IDs de los puestos no coinciden.
+Each worker prompt file contains its full operating instructions (companies, queries, title filter, evaluation pipeline, output format). **Do not modify worker behavior here — edit the individual prompt files.**
 
-| ✅ Correcto (corporativa) | ❌ Incorrecto como primera opción (ATS directo) |
-|---|---|
-| `https://careers.mastercard.com` | `https://mastercard.wd1.myworkdayjobs.com` |
-| `https://openai.com/careers` | `https://job-boards.greenhouse.io/openai` |
-| `https://stripe.com/jobs` | `https://jobs.lever.co/stripe` |
+---
 
-Fallback: si solo tienes la URL ATS directa, navega primero al sitio web de la empresa y localiza su página corporativa de empleo. Usa la URL ATS directa únicamente si la empresa no tiene página corporativa propia.
+## Pre-scan setup (each worker does this independently)
 
-**Patrones conocidos por plataforma:**
-- **Ashby:** `https://jobs.ashbyhq.com/{slug}`
-- **Greenhouse:** `https://job-boards.greenhouse.io/{slug}` o `https://job-boards.eu.greenhouse.io/{slug}`
-- **Lever:** `https://jobs.lever.co/{slug}`
-- **BambooHR:** lista `https://{company}.bamboohr.com/careers/list`; detalle `https://{company}.bamboohr.com/careers/{id}/detail`
-- **Teamtailor:** `https://{company}.teamtailor.com/jobs`
-- **Workday:** `https://{company}.{shard}.myworkdayjobs.com/{site}`
-- **Custom:** La URL propia de la empresa (ej: `https://openai.com/careers`)
+Each worker, before scanning:
 
-**Patrones de API/feed por plataforma:**
-- **Ashby API:** `https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams`
-- **BambooHR API:** lista `https://{company}.bamboohr.com/careers/list`; detalle `https://{company}.bamboohr.com/careers/{id}/detail` (`result.jobOpening`)
-- **Lever API:** `https://api.lever.co/v0/postings/{company}?mode=json`
-- **Teamtailor RSS:** `https://{company}.teamtailor.com/jobs.rss`
-- **Workday API:** `https://{company}.{shard}.myworkdayjobs.com/wday/cxs/{company}/{site}/jobs`
+1. Read `portals.yml` → `title_filter`, `tracked_companies`, `search_queries`
+2. Read `data/scan-history.tsv` → build seen-set of already-processed URLs
+3. Read `data/applications.md` → build seen-set of already-evaluated company+role pairs
+4. Read `modes/_profile.md` and `cv.md` → load profile for evaluation
+5. Read `data/deadlines.tsv` → check for URGENT (≤14 days) and UPCOMING (≤30 days) deadlines; include in sector summary
 
-**Si `careers_url` no existe** para una empresa:
-1. Intentar el patrón de su plataforma conocida
-2. Si falla, hacer un WebSearch rápido: `"{company}" careers jobs`
-3. Navegar con Playwright para confirmar que funciona
-4. **Guardar la URL encontrada en portals.yml** para futuros scans
+---
 
-**Si `careers_url` devuelve 404 o redirect:**
-1. Anotar en el resumen de salida
-2. Intentar scan_query como fallback
-3. Marcar para actualización manual
+## Stream A methodology (Workers 1–4)
 
-## Mantenimiento del portals.yml
+**Goal:** Visit every company career page in the worker's sector and surface roles matching the profile.
 
-- **SIEMPRE guardar `careers_url`** cuando se añade una empresa nueva
-- Añadir nuevos queries según se descubran portales o roles interesantes
-- Desactivar queries con `enabled: false` si generan demasiado ruido
-- Ajustar keywords de filtrado según evolucionen los roles target
-- Añadir empresas a `tracked_companies` cuando interese seguirlas de cerca
-- Verificar `careers_url` periódicamente — las empresas cambian de plataforma ATS
+### Level 1 — WebFetch + careers page
+
+For each company:
+1. WebFetch the `careers_url` → extract all job listings (title + URL + posting date)
+   - Explicit dates: "Posted YYYY-MM-DD", ISO timestamps in `<time>` elements
+   - Relative dates: "2 days ago", "3 weeks ago" → convert to absolute using today's date
+   - No date found → `date_unknown`
+2. Apply title filter
+3. **If WebFetch fails** (404, 403, timeout, blank, no listings): run `scan_query` via WebSearch as fallback. **Never skip the company.**
+
+### Level 2 — ATS API (where applicable)
+
+For companies on known ATS platforms, query the structured API in parallel with Level 1:
+
+| ATS | Endpoint | Date field |
+|-----|----------|------------|
+| Greenhouse | `https://boards-api.greenhouse.io/v1/boards/{slug}/jobs` | `updated_at` |
+| Lever | `https://api.lever.co/v0/postings/{slug}?mode=json` | `createdAt` (ms epoch) |
+| Ashby | `POST https://jobs.ashbyhq.com/api/non-user-graphql?op=ApiJobBoardWithTeams` | `publishedDate` |
+| Workday | `POST https://{co}.{shard}.myworkdayjobs.com/wday/cxs/{co}/{site}/jobs` | `postedOn` |
+
+ATS API dates are authoritative — prefer them over page-inferred dates.
+
+### Title filter (all workers)
+
+- At least 1 keyword from `positive` must appear in title (case-insensitive)
+- 0 keywords from `negative` may appear
+- When in doubt, pass through — missing a good role costs more than evaluating a borderline one
+
+Roles failing the title filter → `skipped_title` in scan-history.tsv.
+
+---
+
+## Stream B methodology (Worker 5)
+
+**Goal:** Search job boards using target job titles; surface roles at companies not yet tracked.
+
+Worker 5 runs:
+- All `search_queries` from `portals.yml` where `enabled: true`
+- 35 fixed discovery queries (defined in `batch/sector-prompts/stream-b.md`)
+
+### Liveness check (Stream B only)
+
+WebSearch results can be stale. For each URL from Stream B, before evaluating:
+1. WebFetch the URL
+2. Expired signals: "no longer available", "position filled", "job has expired", URL `?error=true`, page <300 chars after nav strip → `skipped_expired`
+3. Also extract posting date from page content or search snippet
+
+Stream A results skip liveness check — career pages are inherently live.
+
+### New company discovery (Stream B)
+
+For every company found in Stream B:
+- If not in `portals.yml` tracked_companies → tag as `new_company_discovery`
+- After evaluations: any `new_company_discovery` role scoring ≥ 3.5 → auto-add company to portals.yml:
+
+```yaml
+  - name: {Company Name}
+    careers_url: {confirmed URL}
+    scan_method: websearch
+    scan_query: '"{company name}" "health economics" OR "analytics" OR "market access" OR "strategy" OR "consultant" OR "analyst" London'
+    notes: "Auto-added {YYYY-MM-DD}. Discovered via Stream B. Score: {X.X}/5 for '{role title}'."
+    enabled: true
+```
+
+Add under `# ── Newly Discovered` at end of portals.yml. Validate YAML after each addition.
+
+---
+
+## Dedup (each worker)
+
+Before evaluating any role:
+1. **Exact URL** match against seen-set → `skipped_dup`
+2. **Normalised company + role title** (lowercase, strip punctuation) match against seen-set → `skipped_dup`
+
+---
+
+## Staleness classification (Worker 5 / Stream B)
+
+Compute `days_posted = today − posting_date`:
+
+| Age | Label | Treatment |
+|-----|-------|-----------|
+| 0–30 days | **Fresh** | Normal evaluation flow |
+| 31+ days | **Stale** | Evaluate normally; display in STALE section |
+| Unknown | **Fresh** | Never penalise for unknown date |
+
+Never skip a stale role — evaluate it and flag in output.
+
+---
+
+## Evaluation pipeline (all workers)
+
+For every net-new role passing title filter, liveness, and dedup:
+
+1. WebFetch the full JD (fallback: WebSearch for cached copy)
+2. **Visa hard filter:** if JD explicitly states "no sponsorship" / "no visa support" / "must have right to work without restriction" → `SKIP`; log to scan-history; stop
+3. Run full evaluation (Blocks A–G) per `modes/oferta.md` + `modes/_profile.md`
+4. Write report to `reports/{###}-{company-slug}-{YYYY-MM-DD}.md`
+5. Write TSV to `batch/tracker-additions/{###}-{company-slug}.tsv`
+6. Append to `data/scan-history.tsv`
+
+**Report number** = max existing file number in `reports/` + 1 (read at start of each evaluation to avoid collisions between workers).
+
+**Score thresholds:**
+- ≥ 4.0 → `Evaluated` — flag as **PRIORITY**
+- 3.5–3.9 → `Evaluated` — flag as **APPLY**
+- 3.0–3.4 → `Evaluated` — flag as **CONSIDER**
+- < 3.0 → `Evaluated` — in tracker; user decides
+- Hard blocker → `SKIP`
+
+**Do not skip any net-new role.** The user reviews scores; the worker evaluates everything ≥ 0.0.
+
+---
+
+## Merge step (after all 5 workers complete)
+
+```bash
+node merge-tracker.mjs
+```
+
+Merges all TSV files in `batch/tracker-additions/` into `data/applications.md`.
+
+Then optionally:
+```bash
+node verify-pipeline.mjs
+```
+
+---
+
+## Deadlines check
+
+Read `data/deadlines.tsv`. Compute `days_remaining = deadline_date − today`:
+- **URGENT**: ≤14 days
+- **UPCOMING**: ≤30 days
+- **30-day prep trigger**: if entry is newly ≤30 days and notes don't contain "Prep flagged", add "Prep flagged {date}" to notes and alert
+
+Always print the deadlines block first in the output summary.
+
+---
+
+## Output Summary
+
+After merge, print:
+
+```
+{Deadlines block — always first}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+DEADLINES CHECK — {YYYY-MM-DD}
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+🚨 URGENT  {N} deadline(s) ≤14 days
+  {company}  {role}  │  {N} days  │  {url}
+⚠️  UPCOMING  {N} deadline(s) ≤30 days
+  {company}  {role}  │  {N} days
+📅 NEXT 90 DAYS
+  {company}  {role}  │  ≈{N} days
+[All clear — no deadlines within 30 days] if none
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+═══════════════════════════════════════════════════════
+Parallel Scan — {YYYY-MM-DD}
+═══════════════════════════════════════════════════════
+
+WORKER SUMMARY
+  Worker 1 (Pharma + MedTech):      {N} evaluated, {N} skipped
+  Worker 2 (Consulting & Advisory): {N} evaluated, {N} skipped
+  Worker 3 (Health Services + NGOs): {N} evaluated, {N} skipped
+  Worker 4 (In-house Strategy):     {N} evaluated, {N} skipped
+  Worker 5 (Stream B):              {N} evaluated, {N} skipped  ({N} expired, {N} new companies)
+
+TOTAL
+  Net-new roles evaluated: {N}
+  Duplicates skipped: {N}
+  Hard-blocker SKIPs: {N}
+  New companies auto-added to portals.yml: {N}
+
+═══════════════════════════════════════════════════════
+RESULTS — ranked by score
+═══════════════════════════════════════════════════════
+
+🔴 PRIORITY (4.0+)
+  {score}/5  {Company}  |  {Role Title}  |  Report #{###}
+
+🟡 APPLY (3.5–3.9)
+  {score}/5  {Company}  |  {Role Title}  |  Report #{###}
+
+🟢 CONSIDER (3.0–3.4)
+  {score}/5  {Company}  |  {Role Title}  |  Report #{###}
+
+⚪ LOW FIT (<3.0)
+  {score}/5  {Company}  |  {Role Title}  |  Report #{###}
+
+🕐 STALE (posted >30 days — verify still open before applying)
+  {score}/5  {Company}  |  {Role Title}  |  Report #{###}  |  Posted {N} days ago
+[Omit this section if no stale roles]
+
+NEW COMPANIES AUTO-ADDED TO portals.yml
+  + {Company} (score: {X.X}/5, role: {title})
+
+═══════════════════════════════════════════════════════
+Next: review PRIORITY roles and run /career-ops apply when ready.
+═══════════════════════════════════════════════════════
+```
+
+---
+
+## Scan History Format
+
+`data/scan-history.tsv` — 7 tab-separated columns:
+
+```
+url	first_seen	portal	title	company	status	posted_date
+```
+
+`posted_date` is `YYYY-MM-DD` when known, else `unknown`.
+
+Valid status values: `added`, `skipped_title`, `skipped_dup`, `skipped_expired`, `skipped_visa`, `skipped_closed`
+
+---
+
+## Error Handling
+
+| Error | Action |
+|-------|--------|
+| careers_url → 404 | WebFetch detects redirect/404 → WebSearch fallback; flag URL in summary |
+| 403 / bot block | WebSearch fallback; log `playwright_fallback` in summary |
+| WebSearch fallback also returns nothing | Mark company `skipped_expired`; note in summary |
+| JD content unreadable | Try WebSearch for cached copy; if still unavailable, score conservatively and note in report |
+| portals.yml write fails (new company) | Log intended entry to summary for manual paste |
+| YAML invalid after auto-add | Revert addition; log raw YAML in summary |
+| Report number collision (two workers pick same number) | Worker that writes second gets next available number — always read `reports/` fresh before writing |
+
+---
+
+## Maintenance Notes
+
+- Worker prompt files live in `batch/sector-prompts/` — edit them to adjust company lists, queries, or framing
+- To add a new sector: create a new prompt file, add the sector name to `ALL_SECTORS` in `sector-runner.sh`
+- Disable noisy queries with `enabled: false` in `portals.yml`
+- After Stream B surfaces a new company 2+ times across separate scans, promote from auto-discovered to a curated entry with a specific `scan_query`
+- Fixed discovery queries are in `batch/sector-prompts/stream-b.md` — update them there as target roles evolve

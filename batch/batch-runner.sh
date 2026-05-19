@@ -43,7 +43,7 @@ Uses your default Claude model (Claude Max subscription).
 Usage: batch-runner.sh [OPTIONS]
 
 Options:
-  --parallel N         Number of parallel workers (default: 1)
+  --parallel N         Number of parallel workers (default: 1; recommended: 5 with Claude Max)
   --dry-run            Show what would be processed, don't execute
   --retry-failed       Only retry offers marked as "failed" in state
   --start-from N       Start from offer ID N (skip earlier IDs)
@@ -65,14 +65,22 @@ Examples:
   # Dry run to see pending offers
   ./batch-runner.sh --dry-run
 
-  # Process all pending
+  # Process all pending (sequential)
   ./batch-runner.sh
 
-  # Retry only failed offers
-  ./batch-runner.sh --retry-failed
+  # Claude Max: 5 parallel workers (recommended)
+  ./batch-runner.sh --parallel 5
 
-  # Process 2 at a time starting from ID 10
-  ./batch-runner.sh --parallel 2 --start-from 10
+  # Retry only failed offers with 5 workers
+  ./batch-runner.sh --retry-failed --parallel 5
+
+  # Process 5 at a time starting from ID 10
+  ./batch-runner.sh --parallel 5 --start-from 10
+
+NOTE: For sector-based scanning (all 375 companies, 100+ queries), use:
+  ./batch/sector-runner.sh          (5 parallel sector workers)
+  ./batch/morning-scan.sh           (full daily automation)
+This file is for evaluating specific URLs from batch-input.tsv.
 USAGE
 }
 
